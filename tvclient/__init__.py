@@ -21,9 +21,27 @@ from tvclient.protocol import (
     TVCacheServerError,
 )
 from tvclient.tool_call import TestToolCall, ToolCall
+from tvclient.turn_layout import (
+    ChainEntry,
+    HybridLayout,
+    PerCallLayout,
+    TurnEntry,
+    TurnLayout,
+    TurnPlan,
+    WholeTurnLayout,
+    make_layout,
+)
 
 __all__ = [
     "AbstractForkGenerator",
+    "ChainEntry",
+    "HybridLayout",
+    "PerCallLayout",
+    "TurnEntry",
+    "TurnLayout",
+    "TurnPlan",
+    "WholeTurnLayout",
+    "make_layout",
     "CLAIM_FAILED",
     "CLAIM_MISSING",
     "CLAIM_OWNER",
