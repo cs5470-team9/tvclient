@@ -5,7 +5,7 @@ import contextlib
 import logging
 import os
 import time
-from typing import List, Optional, Tuple, Type
+from typing import List, Optional, Sequence, Tuple, Type
 
 from tvclient.client import FindResult, TVCacheClient
 from tvclient.protocol import CLAIM_OWNER, CLAIM_PENDING, CLAIM_READY
@@ -17,6 +17,8 @@ from tvclient.snapshot_policy import (
     SnapshotPolicy,
 )
 from tvclient.tool_call import TestToolCall, ToolCall
+from tvclient.turn_executor import TurnResult, TurnRun
+from tvclient.turn_layout import TurnLayout
 
 MAX_RUNTIME_MS = 2**32
 # Length of one Inspect long poll while waiting on another rollout's execution;
@@ -51,11 +53,20 @@ class TvcacheToolExecutor:
         ttl: Optional[int] = None,
         coalesce: bool = False,
         max_wait_seconds: float = 1800.0,
+        layout: Optional[TurnLayout] = None,
     ):
         self.client = TVCacheClient(host, port)
-        if coalesce and INSPECT_WAIT_MS / 1000 >= self.client.timeout:
+        if (coalesce or layout is not None) and INSPECT_WAIT_MS / 1000 >= self.client.timeout:
             raise ValueError("INSPECT_WAIT_MS must be below the client request timeout")
         self.coalesce = coalesce
+        # Turn path only (lookup_or_execute_turn): how a turn maps to entries,
+        # and a second connection that carries only Inspect long polls, so a
+        # wait never delays this rollout's own publishes.
+        self.layout = layout
+        self._wait_client: Optional[TVCacheClient] = None
+        # Chain keys of the first turn whose write failed; turns at or below it
+        # run uncached (see turn_executor).
+        self._tainted_chain: Optional[List[str]] = None
         # A waiter gives up and executes the call itself after this long, so a
         # hung owner can delay other rollouts but never strand them.
         self.max_wait_seconds = max_wait_seconds
@@ -99,6 +110,8 @@ class TvcacheToolExecutor:
         if self._pending_stops:
             await asyncio.gather(*self._pending_stops, return_exceptions=True)
             self._pending_stops = []
+        if self._wait_client is not None:
+            await self._wait_client.close()
         await self.client.close()
 
     # ISSUE: if the caller doesn't call set_rollout_id, logging fails even to console, can we create a logger that just ignores the strings,
@@ -133,6 +146,46 @@ class TvcacheToolExecutor:
         if self.coalesce:
             return await self._claim_or_execute(prefix, path, stateful_calls, current)
         return await self._find_or_execute(path, stateful_calls, current)
+
+    async def lookup_or_execute_turn(self, turns: Sequence[Sequence[ToolCall]]) -> TurnResult:
+        """Executes the last turn's calls concurrently unless the cache serves them.
+
+        turns is the rollout's full turn history; the last turn is the current
+        one. The executor's layout maps each earlier turn onto the stateful
+        chain (the cache prefix) and the current turn onto the entries claimed
+        under it. Always coalesces. Returns one outcome per call of the current
+        turn, in its input order.
+        """
+        if self.layout is None:
+            raise ValueError("lookup_or_execute_turn needs an executor created with a layout")
+        if not turns:
+            raise ValueError("turns must include the current turn")
+        *history, current = turns
+        chain = [step for turn in history for step in self.layout.plan(turn).chain]
+        plan = self.layout.plan(current)
+        self.total_calls += len(current)
+        if not plan.entries:
+            return TurnResult([], 0)
+        prefix = [step.key for step in chain]
+        tainted = self._tainted_chain
+        uncached = tainted is not None and prefix[: len(tainted)] == tainted
+        return await TurnRun(self, chain, plan, uncached).run()
+
+    async def test_turn(self, turns: Sequence[Sequence[ToolCall]]) -> str:
+        """test() for the turn path: the test result for the state the turns
+        lead to, as a final one-call stateless turn. Stops the environment."""
+        result = await self.lookup_or_execute_turn(list(turns) + [[TestToolCall("")]])
+        await self._stop_rollout_environment()
+        return result.outcomes[0].value
+
+    def _waiting_client(self) -> TVCacheClient:
+        """The connection that carries the turn path's Inspect long polls; it
+        connects lazily on its first request."""
+        if self._wait_client is None:
+            self._wait_client = TVCacheClient(
+                self.client.host, self.client.port, timeout=self.client.timeout
+            )
+        return self._wait_client
 
     async def _find_or_execute(
         self, path: List[str], stateful_calls: List[ToolCall], current: ToolCall
@@ -232,13 +285,21 @@ class TvcacheToolExecutor:
         )
         return await self._find_or_execute(path, stateful_calls, current)
 
-    async def _wait_for_owners(self, prefix: List[str], entries: List[str]) -> List[Optional[str]]:
+    async def _wait_for_owners(
+        self,
+        prefix: List[str],
+        entries: List[str],
+        client: Optional[TVCacheClient] = None,
+        deadline: Optional[float] = None,
+    ) -> List[Optional[str]]:
         """Each entry's published value, or None if its owner failed or the
-        wait exceeded max_wait_seconds."""
-        deadline = time.monotonic() + self.max_wait_seconds
+        wait exceeded max_wait_seconds (or the given monotonic deadline)."""
+        client = client or self.client
+        if deadline is None:
+            deadline = time.monotonic() + self.max_wait_seconds
         while True:
             remaining_ms = int((deadline - time.monotonic()) * 1000)
-            response = await self.client.inspect(
+            response = await client.inspect(
                 self.task_name, prefix, entries, wait_ms=max(0, min(INSPECT_WAIT_MS, remaining_ms))
             )
             if remaining_ms <= 0 or all(o.status != CLAIM_PENDING for o in response.outcomes):
@@ -272,6 +333,31 @@ class TvcacheToolExecutor:
             self.rollout_sandbox is not None
             and tool_call_list[: len(self.sandbox_history)] == self.sandbox_history
         )
+        return await self._resume_environment(
+            found, tool_call_list, live_usable, len(tool_call_list) - 1
+        )
+
+    async def _acquire_environment_at(
+        self, found: FindResult, target: List[str]
+    ) -> Tuple[Sandbox, int]:
+        """Like _acquire_environment, for executing on the state reached by the
+        chain keys in target (the turn path). The returned depth is how many
+        of target's chain steps the environment already holds."""
+        history = self.sandbox_history
+        live_usable = (
+            self.rollout_sandbox is not None
+            and len(history) <= len(target)
+            and target[: len(history)] == history
+        )
+        return await self._resume_environment(found, target, live_usable, len(target))
+
+    async def _resume_environment(
+        self,
+        found: FindResult,
+        tool_call_list: List[str],
+        live_usable: bool,
+        target_depth: int,
+    ) -> Tuple[Sandbox, int]:
         live_depth = len(self.sandbox_history) if live_usable else 0
 
         # A sandbox cached at the full path already includes the current call's
@@ -290,10 +376,10 @@ class TvcacheToolExecutor:
             return lpm_sandbox, lpm_depth
 
         if live_usable:
-            if live_depth < len(tool_call_list) - 1:
+            if live_depth < target_depth:
                 self.logger.debug(
                     f"[ENV]: Fast-forwarding {self.rollout_sandbox.get_id()} from depth "
-                    f"{live_depth} to {len(tool_call_list) - 1} for rollout {self.rollout_id}"
+                    f"{live_depth} to {target_depth} for rollout {self.rollout_id}"
                 )
             return self.rollout_sandbox, live_depth
 
